@@ -141,7 +141,7 @@ GHOST_STEP_MS = 2 * TICK_MS
 FRAME_MS = 16
 FILL_MS = 240
 VICTORY_FILL_MS = 700
-GRADIENT_COLORS = ((39, 132, 149), (65, 86, 156), (143, 70, 138))
+GRADIENT_COLORS = ((122, 205, 255), (43, 109, 196), (14, 39, 91))
 
 FILL_SWEEPS = (
     lambda cell: (cell[0], cell[1]),
