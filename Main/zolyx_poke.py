@@ -4,6 +4,7 @@ import tkinter as tk
 from collections import deque
 from dataclasses import dataclass
 from random import Random
+from time import monotonic
 
 
 COLS, ROWS = 48, 28
@@ -135,11 +136,20 @@ TRAIL = "#fbc86b"
 WHITE = "#f3f1ff"
 MUTED = "#b6b9d5"
 FONT = "Courier New"
+TICK_MS = 50
+GHOST_STEP_MS = 2 * TICK_MS
+FRAME_MS = 16
+FILL_MS = 240
+VICTORY_FILL_MS = 700
+GRADIENT_COLORS = ((39, 132, 149), (65, 86, 156), (143, 70, 138))
 
-GHOST_PIXELS = (
-    ("..##...", ".####..", "#####..", "#o##o#.", "######.", ".#####.", "...###.", ".....##"),
-    ("..##...", ".####..", "######.", "#o##o#.", "######.", ".#####.", "..####.", "...##.."),
+FILL_SWEEPS = (
+    lambda cell: (cell[0], cell[1]),
+    lambda cell: (cell[1], -cell[0]),
+    lambda cell: (cell[0] + cell[1], cell[0]),
 )
+
+GHOST_PIXELS = ("..##...", ".####..", "#####..", "#o##o#.", "######.", ".#####.", "...###.", ".....##")
 
 
 class Arcade:
@@ -149,12 +159,26 @@ class Arcade:
         root.resizable(False, False)
         self.canvas = tk.Canvas(root, width=WIDTH, height=HEIGHT, bg=BACKGROUND, highlightthickness=0)
         self.canvas.pack()
+        self.gradient = self.make_gradient()
+        self.fill_image = tk.PhotoImage(master=root, width=FIELD_WIDTH, height=FIELD_HEIGHT)
+        self.canvas.create_image(LEFT, TOP, image=self.fill_image, anchor="nw")
+        self.draw_board()
+        self.trail_item = self.canvas.create_line(0, 0, 0, 0, fill=TRAIL, width=10,
+                                                  joinstyle="round", state="hidden")
+        self.ghost_images = [self.make_ghost_image(color) for color in GHOST_COLORS]
+        self.ghost_items = [
+            self.canvas.create_image(0, 0, image=image, anchor="nw", tags="ghost")
+            for image in self.ghost_images
+        ]
+        self.player_item = self.canvas.create_polygon(0, 0, 0, 0, 0, 0, 0, 0,
+                                                       fill=WHITE, outline=BACKGROUND, width=2)
         self.keys = []
         self.reset()
         root.bind("<KeyPress>", self.key_down)
         root.bind("<KeyRelease>", self.key_up)
         root.bind("<FocusOut>", self.clear_keys)
         self.tick()
+        self.animate()
 
     def reset(self):
         self.game = Game()
@@ -163,8 +187,20 @@ class Arcade:
         self.paused = False
         self.pending_direction = None
         self.recovering = 0
-        self.ghost_frame = 0
-        self.board_dirty = True
+        self.player_origin = self.game.player
+        self.player_elapsed = TICK_MS
+        self.trail_points = []
+        self.ghost_tick = 0
+        self.ghost_origins = [ghost.position for ghost in self.game.ghosts]
+        self.ghost_elapsed = GHOST_STEP_MS
+        self.last_frame = monotonic()
+        self.fill_image.blank()
+        self.fill_cells = []
+        self.fill_index = 0
+        self.fill_elapsed = 0
+        self.fill_duration = FILL_MS
+        self.sweep_index = 0
+        self.displayed_percent = 0
 
     def key_down(self, event):
         key = event.keysym
@@ -173,9 +209,9 @@ class Arcade:
         self.keys.append(key)
         if key == "Escape":
             self.root.destroy()
-        elif key.lower() == "r" or (key == "Return" and self.game.result):
+        elif key.lower() == "r" or (key == "Return" and self.game.result and not self.fill_cells):
             self.reset()
-        elif key.lower() == "p" and self.started and not self.game.result:
+        elif key.lower() == "p" and self.started and (not self.game.result or self.fill_cells):
             self.paused = not self.paused
         elif key in ARROWS and not self.paused:
             self.started = True
@@ -188,34 +224,124 @@ class Arcade:
     def clear_keys(self, _event):
         self.keys.clear()
         self.pending_direction = None
-        if self.started and not self.game.result:
+        if self.started and (not self.game.result or self.fill_cells):
             self.paused = True
 
     def tick(self):
+        self.draw_motion()
         game = self.game
-        if self.started and not self.paused and not game.result:
+        if self.started and not self.paused and not game.result and not self.fill_cells:
             if self.recovering:
                 self.recovering -= 1
             else:
-                previous_lives, previous_claimed = game.lives, len(game.claimed)
+                previous_lives = game.lives
+                previous_player = game.player
                 direction = self.pending_direction
                 self.pending_direction = None
                 if direction is None:
                     direction = next((ARROWS[key] for key in reversed(self.keys) if key in ARROWS), None)
+                new_cells = set()
                 if direction is not None:
+                    previous_claimed = game.claimed.copy() if game.trail else game.claimed
                     game.move_player(direction)
-                self.ghost_frame += 1
-                if game.lives == previous_lives and not game.result and self.ghost_frame % 2 == 0:
+                    new_cells = game.claimed - previous_claimed
+                self.ghost_tick += 1
+                if game.lives == previous_lives and not new_cells and self.ghost_tick % 2 == 0:
+                    self.ghost_origins = [ghost.position for ghost in game.ghosts]
                     game.move_ghosts()
+                    self.ghost_elapsed = 0 if game.lives == previous_lives else GHOST_STEP_MS
                 if game.lives < previous_lives:
                     self.recovering = 13
-                self.board_dirty |= len(game.claimed) != previous_claimed
+                    self.player_origin = game.player
+                    self.player_elapsed = TICK_MS
+                    self.trail_points.clear()
+                elif game.player != previous_player:
+                    self.player_origin = previous_player
+                    self.player_elapsed = 0
+                    if game.trail or new_cells:
+                        self.trail_points.append(self.cell_center(*previous_player))
+                if new_cells:
+                    self.queue_fill(new_cells)
 
-        if self.board_dirty:
-            self.draw_board()
-            self.board_dirty = False
         self.draw_frame()
-        self.root.after(50, self.tick)
+        self.root.after(TICK_MS, self.tick)
+
+    def animate(self):
+        self.draw_motion()
+        self.root.after(FRAME_MS, self.animate)
+
+    def draw_motion(self):
+        now = monotonic()
+        elapsed = (now - self.last_frame) * 1000
+        self.last_frame = now
+        if not self.paused:
+            # Let the player reach the endpoint before spending time on the fill.
+            fill_time = max(0, elapsed - (TICK_MS - self.player_elapsed))
+            self.player_elapsed = min(TICK_MS, self.player_elapsed + elapsed)
+            self.ghost_elapsed = min(GHOST_STEP_MS, self.ghost_elapsed + elapsed)
+            if self.fill_cells and self.player_elapsed == TICK_MS:
+                self.reveal_fill(fill_time)
+            progress = self.ghost_elapsed / GHOST_STEP_MS
+            for item, ghost, (old_x, old_y) in zip(self.ghost_items, self.game.ghosts, self.ghost_origins):
+                x, y = ghost.position
+                px = LEFT + 1 + round((old_x + (x - old_x) * progress) * CELL)
+                py = TOP + round((old_y + (y - old_y) * progress) * CELL)
+                self.canvas.coords(item, px, py)
+            self.draw_player()
+
+    def queue_fill(self, cells):
+        if self.game.percent >= TARGET:
+            x, y = self.game.player
+
+            def wave(cell):
+                col, row = cell
+                return ((col - x) ** 2 + (row - y) ** 2, row, col)
+
+            order = wave
+            self.fill_duration = VICTORY_FILL_MS
+        else:
+            order = FILL_SWEEPS[self.sweep_index]
+            self.sweep_index = (self.sweep_index + 1) % len(FILL_SWEEPS)
+            self.fill_duration = FILL_MS
+        self.fill_cells = sorted(cells, key=order)
+        self.fill_index = 0
+        self.fill_elapsed = 0
+
+    def reveal_fill(self, elapsed):
+        self.fill_elapsed += elapsed
+        progress = min(1, self.fill_elapsed / self.fill_duration)
+        total = len(self.fill_cells)
+        end = int(progress * total)
+        copy = self.fill_image.tk.call
+        for col, row in self.fill_cells[self.fill_index:end]:
+            x, y = col * CELL, row * CELL
+            copy(self.fill_image, "copy", self.gradient, "-from", x, y, x + CELL, y + CELL, "-to", x, y)
+        self.fill_index = end
+        visible = len(self.game.claimed) - self.game.border_size - (total - end)
+        self.displayed_percent = 100 * visible // PLAYABLE_CELLS
+        if end == total:
+            self.fill_cells.clear()
+            self.draw_frame()
+
+    def cell_center(self, x, y):
+        return LEFT + x * CELL + CELL // 2, TOP + y * CELL + CELL // 2
+
+    def draw_player(self):
+        old_x, old_y = self.cell_center(*self.player_origin)
+        x, y = self.cell_center(*self.game.player)
+        progress = self.player_elapsed / TICK_MS
+        px = round(old_x + (x - old_x) * progress)
+        py = round(old_y + (y - old_y) * progress)
+        self.canvas.coords(self.player_item, px, py - 7, px + 7, py, px, py + 7, px - 7, py)
+
+        if progress == 1 and not self.game.trail:
+            self.trail_points.clear()
+        if self.trail_points:
+            points = [coordinate for point in self.trail_points for coordinate in point]
+            self.canvas.coords(self.trail_item, *points, px, py)
+            self.canvas.itemconfigure(self.trail_item, state="normal")
+        else:
+            self.canvas.itemconfigure(self.trail_item, state="hidden")
 
     def label(self, x, y, text, size, color=WHITE, anchor="w", bold=False):
         weight = "bold" if bold else "normal"
@@ -224,53 +350,46 @@ class Arcade:
 
     def draw_board(self):
         canvas = self.canvas
-        canvas.delete("board")
         canvas.create_rectangle(LEFT, TOP, LEFT + FIELD_WIDTH, TOP + FIELD_HEIGHT,
+                                fill=CLAIMED, width=0, tags="board")
+        canvas.create_rectangle(LEFT + CELL, TOP + CELL, LEFT + FIELD_WIDTH - CELL, TOP + FIELD_HEIGHT - CELL,
                                 fill=FIELD, width=0, tags="board")
-        for x in range(LEFT, LEFT + FIELD_WIDTH, CELL * 4):
-            canvas.create_line(x, TOP, x, TOP + FIELD_HEIGHT, fill=GRID, tags="board")
-        for y in range(TOP, TOP + FIELD_HEIGHT, CELL * 4):
-            canvas.create_line(LEFT, y, LEFT + FIELD_WIDTH, y, fill=GRID, tags="board")
-
-        claimed = self.game.claimed
-        for y in range(ROWS):
-            for x in range(COLS):
-                if (x, y) in claimed:
-                    px, py = LEFT + x * CELL, TOP + y * CELL
-                    canvas.create_rectangle(px, py, px + CELL, py + CELL,
-                                            fill=CLAIMED, width=0, tags="board")
-                    if (x, y - 1) not in claimed or (x, y + 1) not in claimed:
-                        canvas.create_rectangle(px + 2, py + 7, px + CELL - 2, py + 9,
-                                                fill=CLAIMED_EDGE, width=0, tags="board")
+        for x in range(LEFT + CELL * 4, LEFT + FIELD_WIDTH - CELL, CELL * 4):
+            canvas.create_line(x, TOP + CELL, x, TOP + FIELD_HEIGHT - CELL, fill=GRID, tags="board")
+        for y in range(TOP + CELL * 4, TOP + FIELD_HEIGHT - CELL, CELL * 4):
+            canvas.create_line(LEFT + CELL, y, LEFT + FIELD_WIDTH - CELL, y, fill=GRID, tags="board")
         canvas.tag_lower("board")
+
+    def make_gradient(self):
+        # Sample one diagonal gradient in window coordinates, even for separate captures.
+        resolution = 512
+        colors = []
+        for start, end in zip(GRADIENT_COLORS, GRADIENT_COLORS[1:]):
+            for index in range(resolution):
+                colors.append(bytes(round(a + (b - a) * index / resolution) for a, b in zip(start, end)))
+        colors.append(bytes(GRADIENT_COLORS[-1]))
+        columns = [round((LEFT + x) * resolution / (WIDTH - 1)) for x in range(FIELD_WIDTH)]
+        rows = [round((TOP + y) * resolution / (HEIGHT - 1)) for y in range(FIELD_HEIGHT)]
+        pixels = b"".join(colors[x + y] for y in rows for x in columns)
+        header = f"P6\n{FIELD_WIDTH} {FIELD_HEIGHT}\n255\n".encode("ascii")
+        return tk.PhotoImage(master=self.root, data=header + pixels, format="PPM")
 
     def draw_frame(self):
         canvas, game = self.canvas, self.game
         canvas.delete("frame")
         self.label(LEFT, 32, "ZOLYX POKE", 30, bold=True)
         self.label(WIDTH - LEFT, 32, f"LIV  {'◆' * game.lives}{'◇' * (3 - game.lives)}", 21, TRAIL, "e")
-        self.label(LEFT, 73, f"FELT  {game.percent:02d} %", 18, bold=True)
+        self.label(LEFT, 73, f"FELT  {self.displayed_percent:02d} %", 18, bold=True)
         self.label(WIDTH - LEFT, 73, f"MÅL  {TARGET} %", 16, MUTED, "e")
         canvas.create_rectangle(LEFT, 93, WIDTH - LEFT, 99, fill=GRID, width=0, tags="frame")
-        progress_width = FIELD_WIDTH * min(game.percent, TARGET) / TARGET
+        progress_width = FIELD_WIDTH * min(self.displayed_percent, TARGET) / TARGET
         if progress_width:
             canvas.create_rectangle(LEFT, 93, LEFT + progress_width, 99, fill=TRAIL, width=0, tags="frame")
-
-        for x, y in game.trail:
-            px, py = LEFT + x * CELL, TOP + y * CELL
-            canvas.create_rectangle(px, py, px + CELL, py + CELL, fill=TRAIL, width=0, tags="frame")
-        for ghost, color in zip(game.ghosts, GHOST_COLORS):
-            self.draw_ghost(ghost, color)
-
-        x, y = game.player
-        px, py = LEFT + x * CELL + CELL // 2, TOP + y * CELL + CELL // 2
-        canvas.create_polygon(px, py - 7, px + 7, py, px, py + 7, px - 7, py,
-                              fill=WHITE, outline=BACKGROUND, width=2, tags="frame")
 
         footer = TOP + FIELD_HEIGHT + 29
         self.label(LEFT, footer, "PILETASTER  Bevæg og tegn", 15, MUTED)
         self.label(WIDTH - LEFT, footer, "P  Pause    R  Nyt spil", 15, MUTED, "e")
-        if game.result:
+        if game.result and not self.fill_cells:
             self.overlay(game.result, "Tryk Enter for at spille igen")
         elif self.paused:
             self.overlay("PAUSE", "Tryk P for at fortsætte")
@@ -280,15 +399,14 @@ class Arcade:
         elif self.recovering:
             self.label(WIDTH // 2, TOP + 34, "LIV MISTET", 19, TRAIL, "center", True)
 
-    def draw_ghost(self, ghost, color):
-        x, y = ghost.position
-        px, py = LEFT + x * CELL + 1, TOP + y * CELL
-        for row, pixels in enumerate(GHOST_PIXELS[self.ghost_frame // 3 % 2]):
-            for col, pixel in enumerate(pixels if ghost.dx > 0 else pixels[::-1]):
+    def make_ghost_image(self, color):
+        image = tk.PhotoImage(master=self.root, width=CELL, height=CELL)
+        for row, pixels in enumerate(GHOST_PIXELS):
+            for col, pixel in enumerate(pixels):
                 if pixel != ".":
-                    sx, sy = px + 2 * col, py + 2 * row
-                    self.canvas.create_rectangle(sx, sy, sx + 2, sy + 2, width=0,
-                                                 fill=color if pixel == "#" else BACKGROUND, tags="frame")
+                    x, y = 2 * col, 2 * row
+                    image.put(color if pixel == "#" else BACKGROUND, to=(x, y, x + 2, y + 2))
+        return image
 
     def overlay(self, title, text, prompt=""):
         x, y = WIDTH // 2, TOP + FIELD_HEIGHT // 2
